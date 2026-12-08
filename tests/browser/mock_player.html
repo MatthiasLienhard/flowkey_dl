@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Test Song - Test Artist | mock player</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<!-- Stand-in for flowkey's player, for testing browser/capture.js.
+     Options (query string):
+       noclass=1      no class names (capture must find the sheet by shape)
+       nowheel=1      wheel does nothing (auto-scroll must fall back to drag)
+       invert=1       wheel scrolls the other way
+       zoom=0.8       sheet shown scaled down with a CSS transform
+       taint=URL      also draw a cross-origin image, so canvases can't be read
+       delay=ms       tiles are drawn this long after being placed (default 60)
+       progressive=ms tiles are drawn in two halves, this far apart
+       scale=1.8      canvas pixels per CSS pixel
+       width=3430     sheet width in CSS px
+       start=0        initial scroll position
+       dark=1         page uses a dark color scheme
+       progress=1     song progress bar; clicking it jumps (time is not
+                      proportional to sheet position, as in a real song)
+       onlyprogress=1 wheel and drag do nothing; only the progress bar works
+       smooth=ms      scrolling is animated over this long
+       wheelgain=3    the wheel scrolls this many times further than asked
+       snapback=ms    after this long without input the sheet returns to the
+                      playback position (set by the progress bar), like a
+                      player following its playhead
+       lazy=1         a long sheet loads in pieces: it starts short and grows
+                      when you scroll near its end
+       mode=images    picture tiles instead of canvases, as on some flowkey
+                      songs: div.sheet-image elements 512 px wide with a PNG
+                      background (tiles/<n>.png, written by the test), placed
+                      26 px above the top, inside a window-wide container
+       tiles=12       number of picture tiles
+       virtual=1      only picture tiles near the view exist
+     A playback-highlight canvas (narrower, other height) always sits on
+     top of the sheet, as on flowkey; the capture must ignore it.
+-->
+<div class="progress-bar" style="position:absolute;left:200px;top:60px;width:1000px;height:16px;cursor:pointer">
+  <div class="progress-bar-inner" style="position:relative;width:1000px;height:16px;background:#ddd">
+    <div class="progress-background"></div><div class="progress-foreground"></div>
+    <div class="dot" style="position:absolute;top:0;left:0;width:12px;height:16px;background:#2a9d5c"></div>
+  </div>
+</div>
+<canvas id="decoy" width="120" height="24" style="position:fixed;left:8px;bottom:8px;width:120px;height:24px"></canvas>
+<div id="wrapper" class="masked-sheet-wrapper"
+     style="position:relative;width:900px;height:220px;overflow:hidden;margin:300px 0 0 40px;background:#fafafa;touch-action:none">
+  <div id="scroller" class="scrollable-sheet" style="position:absolute;left:0;top:0;width:100%;height:100%">
+    <div class="loop-marker hidden"><div class="drag-handle"></div></div>
+    <div id="tiles" style="position:absolute;top:50%;left:0;height:183px;transform:translateY(-50%)"></div>
+  </div>
+</div>
+<script>
+(() => {
+  const q = new URLSearchParams(location.search);
+  const num = (k, d) => q.has(k) ? parseFloat(q.get(k)) : d;
+  const S = num("scale", 1.8), DELAY = num("delay", 60), PROG = num("progressive", 0);
+  const H = 183, VIEW = 900;
+  let TW = 763.5;   // tile width: on flowkey it depends on the window size
+  const IMAGES = q.get("mode") === "images", VIRTUAL = q.has("virtual");
+  let TOTAL = IMAGES ? num("tiles", 12) * 512 : num("width", 3430), scrollX = num("start", 0);
+  const SMOOTH = num("smooth", 0), GAIN = num("wheelgain", 1), SNAP = num("snapback", 0);
+  const ONLY_PROGRESS = q.has("onlyprogress");
+  let LOADED = q.has("lazy") ? Math.min(TOTAL, 3000) : TOTAL;   // how much of the sheet exists yet
+  let playheadX = num("start", 0), lastInput = Date.now(), anim = null, loading = false;
+  const wrapper = document.getElementById("wrapper");
+  const scroller = document.getElementById("scroller");
+  const tilesEl = document.getElementById("tiles");
+  tilesEl.style.width = LOADED + "px";
+  if (!q.has("progress")) document.querySelector(".progress-bar").remove();
+  if (q.has("dark")) { document.documentElement.style.colorScheme = "dark"; document.body.style.background = "#111"; }
+  if (q.has("noclass")) { wrapper.className = ""; scroller.className = ""; }
+  if (q.has("zoom")) { wrapper.style.transform = `scale(${q.get("zoom")})`; wrapper.style.transformOrigin = "0 0"; }
+  const d = document.getElementById("decoy").getContext("2d");
+  d.fillStyle = "#888"; d.fillRect(0, 0, 60, 24);
+
+  let crossImg = null;
+  const ready = new Promise(res => {
+    if (!q.get("taint")) return res();
+    crossImg = new Image();          // no crossOrigin attribute: taints canvases
+    crossImg.onload = res; crossImg.onerror = res;
+    crossImg.src = q.get("taint");
+  });
+
+  // Draw the part [x0, x0 + w) of the sheet (CSS px) into ctx at scale s.
+  // part: 0 = everything, 1 = first half of the staff only, 2 = the rest.
+  function drawRange(ctx, x0, w, s, part = 0) {
+    ctx.setTransform(s, 0, 0, s, -x0 * s, 0);
+    if (part !== 2) ctx.clearRect(x0, 0, w, H);
+    ctx.fillStyle = "#000";
+    const tops = part === 1 ? [30] : part === 2 ? [110] : [30, 110];
+    for (const top of tops) for (let k = 0; k < 5; k++) ctx.fillRect(x0, top + 8 * k, w, 1);
+    if (part === 1) return;
+    for (let x = 10; x < TOTAL; x += 300) if (x + 2 >= x0 && x <= x0 + w) ctx.fillRect(x, 30, 1.5, 113);
+    for (let n = 0; 40 + 37 * n < TOTAL; n++) {
+      const x = 40 + 37 * n;
+      if (x + 6 < x0 || x - 6 > x0 + w) continue;
+      if (Math.abs(((x - 10) % 300 + 300) % 300 - 150) > 140) continue;   // keep note heads off bar lines
+      ctx.fillStyle = n % 5 === 0 ? "#2a9d5c" : "#000";   // some "played" notes
+      ctx.beginPath(); ctx.ellipse(x, 30 + ((n * 7) % 9) * 4, 5, 3.5, -0.3, 0, 2 * Math.PI); ctx.fill();
+    }
+    if (crossImg && crossImg.complete) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(crossImg, 0, 0, 4, 4); }
+  }
+
+  // Playback highlight: a narrow canvas of another height that follows the view.
+  const hl = document.createElement("canvas");
+  hl.width = Math.round(72.6 * S); hl.height = Math.round(166 * S);
+  Object.assign(hl.style, { position: "absolute", top: "20.3px", width: "72.6px", height: "166px", zIndex: 2 });
+  const hctx = hl.getContext("2d");
+  const g = hctx.createRadialGradient(hl.width / 2, hl.height / 2, 2, hl.width / 2, hl.height / 2, hl.width / 2);
+  g.addColorStop(0, "rgba(0,0,0,0.35)"); g.addColorStop(1, "rgba(0,0,0,0)");
+  hctx.fillStyle = g; hctx.fillRect(0, 0, hl.width, hl.height);
+  (IMAGES ? scroller : tilesEl).appendChild(hl);   // a canvas overlay even on picture-tile pages
+
+  // Virtualised tiles: only those near the view exist; canvases are reused.
+  const live = new Map();   // tile index -> canvas
+  const free = [];
+  function update() {
+    scrollX = Math.max(0, Math.min(scrollX, LOADED - VIEW));
+    if (LOADED < TOTAL && scrollX + VIEW > LOADED - 300 && !loading) {
+      loading = true;                       // load the next piece of a long sheet
+      setTimeout(() => { LOADED = Math.min(TOTAL, LOADED + 2500); tilesEl.style.width = LOADED + "px"; loading = false; update(); }, 300);
+    }
+    scroller.style.transform = `matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,${-scrollX},0,0,1)`;
+    hl.style.left = (scrollX + 300) + "px";
+    if (IMAGES) { updateImages(); return; }
+    const first = Math.max(0, Math.floor((scrollX - 50) / TW));
+    const last = Math.min(Math.ceil(LOADED / TW) - 1, Math.floor((scrollX + VIEW + 50) / TW));
+    for (const [i, c] of live) if (i < first || i > last) { live.delete(i); free.push(c); }
+    for (let i = first; i <= last; i++) {
+      if (live.has(i)) continue;
+      const c = free.pop() || tilesEl.insertBefore(document.createElement("canvas"), hl);
+      const w = Math.min(TW, TOTAL - i * TW);   // tile size does not depend on what is loaded
+      c.width = Math.round(w * S); c.height = Math.round(H * S);   // also clears it
+      Object.assign(c.style, { position: "absolute", left: i * TW + "px", top: "0px", width: w + "px", height: H + "px", zIndex: 1 });
+      const token = c.dataset.token = String(Math.random());
+      const ctx = c.getContext("2d");
+      const draw = (part) => { if (c.dataset.token === token) drawRange(ctx, i * TW, w, S, part); };
+      if (PROG) { setTimeout(() => draw(1), DELAY); setTimeout(() => draw(2), DELAY + PROG); }
+      else setTimeout(() => draw(0), DELAY);
+      live.set(i, c);
+    }
+  }
+
+  // Picture tiles (mode=images).
+  const imgEls = new Map();
+  function updateImages() {
+    const n = Math.round(TOTAL / 512);
+    for (let i = 0; i < n; i++) {
+      const need = !VIRTUAL || (i * 512 < scrollX + VIEW + 600 && (i + 1) * 512 > scrollX - 600);
+      if (need && !imgEls.has(i)) {
+        const d = document.createElement("div");
+        d.className = "sheet-image";
+        Object.assign(d.style, { position: "absolute", left: i * 512 + "px", top: "-26px", width: "512px",
+          height: "210px", backgroundImage: `url("tiles/${i}.png")`, backgroundSize: "100% auto",
+          backgroundRepeat: "no-repeat" });
+        scroller.appendChild(d);
+        imgEls.set(i, d);
+      } else if (!need && imgEls.has(i)) {
+        imgEls.get(i).remove();
+        imgEls.delete(i);
+      }
+    }
+  }
+
+  // Scroll to x, animated when smooth is set.
+  let animTarget = null;
+  function scrollToX(x) {
+    lastInput = Date.now();
+    if (!SMOOTH) { scrollX = x; update(); return; }
+    const from = scrollX, start = performance.now();
+    animTarget = x;
+    cancelAnimationFrame(anim);
+    const stepAnim = now => {
+      const k = Math.min(1, (now - start) / SMOOTH);
+      scrollX = from + (x - from) * (1 - Math.pow(1 - k, 3)); update();
+      if (k < 1) anim = requestAnimationFrame(stepAnim); else animTarget = null;
+    };
+    anim = requestAnimationFrame(stepAnim);
+  }
+  const current = () => animTarget !== null ? animTarget : scrollX;
+
+  let dragX = null;
+  wrapper.addEventListener("pointerdown", e => { if (!ONLY_PROGRESS) dragX = e.clientX; });
+  window.addEventListener("pointermove", e => {
+    if (dragX === null) return;
+    lastInput = Date.now();
+    scrollX -= (e.clientX - dragX); dragX = e.clientX; update();
+  });
+  window.addEventListener("pointerup", () => { dragX = null; });
+  wrapper.addEventListener("wheel", e => {
+    if (q.has("nowheel") || ONLY_PROGRESS) return;
+    e.preventDefault();
+    const delta = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) * GAIN;
+    scrollToX(current() + (q.has("invert") ? -delta : delta));
+  }, { passive: false });
+
+  // Progress bar: song time -> sheet position is not proportional.
+  const bar = document.querySelector(".progress-bar-inner");
+  if (bar) {
+    let seeking = false;
+    const seekAt = e => {
+      const r = bar.getBoundingClientRect();
+      const p = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      bar.querySelector(".dot").style.left = (100 * p) + "%";
+      const x = Math.pow(p, 1.5) * (TOTAL - VIEW);
+      if (x + VIEW > LOADED) { LOADED = Math.min(TOTAL, x + VIEW + 1000); tilesEl.style.width = LOADED + "px"; }
+      playheadX = x;
+      scrollToX(x);
+    };
+    bar.addEventListener("pointerdown", e => { seeking = true; seekAt(e); });
+    window.addEventListener("pointermove", e => { if (seeking) seekAt(e); });
+    window.addEventListener("pointerup", () => { seeking = false; });
+  }
+
+  // Follow the playhead: after a pause without input, go back to it.
+  if (SNAP) setInterval(() => {
+    if (dragX === null && Date.now() - lastInput > SNAP && Math.abs(scrollX - playheadX) > 1 && animTarget === null) {
+      scrollToX(playheadX);
+      lastInput = Date.now();
+    }
+  }, 100);
+
+  window.__mock = {
+    get scrollX() { return scrollX; },
+    get maxScroll() { return TOTAL - VIEW; },
+    get loaded() { return LOADED; },
+    scrollTo(x) { scrollX = x; update(); },
+    // like a window resize: new sheet width and (optionally) new tile width
+    relayout(width, tileWidth) {
+      TOTAL = width; LOADED = width; if (tileWidth) TW = tileWidth;
+      tilesEl.style.width = width + "px"; for (const c of live.values()) free.push(c); live.clear(); update();
+    },
+    reference() {
+      const c = document.createElement("canvas");
+      c.width = Math.round(TOTAL * S); c.height = Math.round(H * S);
+      drawRange(c.getContext("2d"), 0, TOTAL, S);
+      return c.toDataURL("image/png");
+    },
+    barlines() { let n = 0; for (let x = 10; x < TOTAL; x += 300) n++; return n; },
+  };
+  ready.then(update);
+  if (IMAGES) document.querySelector("#tiles").remove();
+})();
+</script>
+</body>
+</html>

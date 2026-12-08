@@ -1,9 +1,11 @@
 #!/bin/python3
 
-from tkinter import Tk, ttk, filedialog
+from tkinter import Tk, ttk, filedialog, messagebox
 from tkinter import Button, Frame, Label, Scale, Entry, Canvas
 from tkinter import HORIZONTAL, END, NW
-from flowkey_dl import flowkey_dl, arange_image, save_png, save_pdf, strip_url
+from flowkey_dl import save_png, save_pdf
+from flowkey_dl.layout import layout_sheet
+from flowkey_dl import FlowkeyError, load_sheet
 from PIL import ImageTk
 
 dim = {"A4 Landscape": (2338, 1652), "A4 Portrait": (1652, 2338)}
@@ -13,7 +15,7 @@ class MainWindow(object):
     def __init__(self, master):
         self._update = None
         self.master = master
-        self.master.title(flowkey_dl)
+        self.master.title("flowkey_dl")
         self.song = Frame(master)
         self.song.grid(row=0, column=0)
         self.layout = Frame(master)
@@ -33,10 +35,13 @@ class MainWindow(object):
         self.artist_l.grid(row=2, column=0)
         self.artist = Entry(song)
         self.artist.grid(row=2, column=1)
-        self.url_l = Label(song, text="url")
+        self.url_l = Label(song, text="url or capture file")
         self.url_l.grid(row=3, column=0)
         self.url = Entry(song)
         self.url.grid(row=3, column=1)
+        self.open_b = Button(song, text="open capture…",
+                             command=self.open_capture)
+        self.open_b.grid(row=3, column=2)
         self.load_b = Button(song, text="load", command=self.load)
         self.load_b.grid(row=4, column=0)
         self.save_b = Button(song, text="save", command=self.save)
@@ -127,7 +132,7 @@ class MainWindow(object):
         )  # 100 dpi
         self.prev_img = [
             ImageTk.PhotoImage(i)
-            for i in arange_image(width=self.prev_width,
+            for i in layout_sheet(None, width=self.prev_width,
                                   height=self.prev_height)
         ]
         self.prev_area = self.canvas.create_image(
@@ -143,9 +148,29 @@ class MainWindow(object):
         self.next_b = Button(preview, text=">", command=self.next_img)
         self.next_b.grid(row=2, column=2)
 
+    def open_capture(self):
+        path = filedialog.askopenfilename(
+            title="Open a capture saved by capture.js",
+            filetypes=[("flowkey capture", "*.json"), ("All files", "*")])
+        if path:
+            self.url.delete(0, END)
+            self.url.insert(0, path)
+            self.load()
+
     def load(self):
-        url = self.url.get()
-        self.image, title, artist = flowkey_dl(url)
+        try:
+            image, title, artist, warnings = load_sheet(self.url.get())
+        except FlowkeyError as e:
+            messagebox.showerror("Cannot load the sheet", str(e))
+            return
+        except Exception as e:
+            messagebox.showerror("Cannot load the sheet",
+                                 f"Unexpected error: {e!r}")
+            return
+        self.image = image
+        self.current_page = 0
+        for w in warnings:
+            messagebox.showwarning("Sheet incomplete", w)
         if artist is not None:
             self.artist.delete(0, END)
             self.artist.insert(0, artist)
@@ -155,9 +180,12 @@ class MainWindow(object):
         self.update_preview(1)
 
     def save(self):
-        # save raw
+        if self.image is None:
+            messagebox.showerror("Nothing to save", "Load a sheet first.")
+            return
+        # cache raw download (skipped for capture files)
         save_png(self.image, self.url.get(),
-                self.artist.get(), self.title.get())
+                 self.artist.get(), self.title.get())
 
         # save processed
         artist=self.artist.get().lower().replace(" ", "_")
@@ -166,10 +194,12 @@ class MainWindow(object):
         path = filedialog.asksaveasfilename(
             defaultextension=".pdf", initialfile=filename
         )
-        if (
-            path is not None
-        ):  # asksaveasfile return `None` if dialog closed with "cancel".
-            save_pdf(self.processed_images, path)
+        if not path:  # dialog cancelled
+            return
+        try:
+            save_pdf(self.get_images(), path)
+        except Exception as e:
+            messagebox.showerror("Cannot save the pdf", str(e))
 
     def pre_img(self):
         if self.current_page > 0:
@@ -198,7 +228,7 @@ class MainWindow(object):
         self._update = self.master.after(delay, self._get_preview)
 
     def get_images(self):
-        return arange_image(
+        return layout_sheet(
             self.image,
             self.title.get(),
             self.artist.get(),
@@ -233,6 +263,9 @@ class MainWindow(object):
             ImageTk.PhotoImage(i.resize((self.prev_width, self.prev_height)))
             for i in self.processed_images
         ]
+        self.current_page = min(self.current_page, len(self.prev_img) - 1)
+        self.preview_lab.config(
+            text=f"Page {self.current_page}/{len(self.prev_img)}")
         # self.canvas.create_image(0,0,anchor=NW,image=ImageTk.PhotoImage(image))
         self.canvas.itemconfig(
             self.prev_area, image=self.prev_img[self.current_page])
